@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! SigmaOS-desktop-accessibility — AT-SPI / a11y stack inspector.
 //!
 //! Checks accessibility bus availability, registered AT-SPI
