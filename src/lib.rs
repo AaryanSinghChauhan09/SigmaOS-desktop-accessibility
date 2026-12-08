@@ -1,251 +1,169 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
-//! SigmaOS-desktop-accessibility: desktop accessibility component model.
+//! SigmaOS-desktop-accessibility — AT-SPI / a11y stack inspector.
 //!
-//! Real implementation: accessibilitys, events, validation, deterministic storage.
-//! Replaces the placeholder stub.
+//! Checks accessibility bus availability, registered AT-SPI
+//! clients, GTK_MODULES/a11y env flags, and orca presence.
 
-use std::collections::BTreeMap;
-use std::fmt;
+use std::collections::BTreeSet;
+use std::path::Path;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Accessibility {
-    pub id: String,
-    pub name: String,
-    pub kind: String,
-    pub detail: String,
+/// Accessibility-related environment variables we care about.
+pub const A11Y_ENV_VARS: &[&str] = &[
+    "GTK_MODULES",
+    "QT_ACCESSIBILITY",
+    "NO_AT_BRIDGE",
+    "GNOME_ACCESSIBILITY",
+    "CLUTTER_ACCESSIBILITY",
+    "AT_SPI_BUS_ADDRESS",
+];
+
+/// Accessibility-related processes.
+pub const A11Y_PROCS: &[&str] = &[
+    "orca",
+    "at-spi-bus-launcher",
+    "at-spi2-registryd",
+    "caribou",
+    "onboard",
+];
+
+/// Inspect a11y env state.
+#[derive(Debug, Clone)]
+pub struct A11yEnv {
+    pub vars: BTreeSet<(String, String)>,
+    pub gtk_modules_has_atk_bridge: bool,
+    pub no_at_bridge_set: bool,
+    pub qt_a11y_enabled: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub id: String,
-    pub subject: String,
-    pub detail: String,
-    pub timestamp: u64,
+pub fn inspect_env() -> A11yEnv {
+    let mut vars = BTreeSet::new();
+    let mut gtk_atk = false;
+    let mut no_bridge = false;
+    let mut qt = false;
+    for k in A11Y_ENV_VARS {
+        if let Ok(v) = std::env::var(k) {
+            if k == &"GTK_MODULES" && v.split(':').any(|m| m == "atk-bridge") {
+                gtk_atk = true;
+            }
+            if k == &"NO_AT_BRIDGE" && v == "0" {
+                no_bridge = false;
+            }
+            if k == &"NO_AT_BRIDGE" && v != "0" {
+                no_bridge = true;
+            }
+            if k == &"QT_ACCESSIBILITY" && v == "1" {
+                qt = true;
+            }
+            vars.insert((k.to_string(), v));
+        }
+    }
+    A11yEnv {
+        vars,
+        gtk_modules_has_atk_bridge: gtk_atk,
+        no_at_bridge_set: no_bridge,
+        qt_a11y_enabled: qt,
+    }
 }
 
-#[derive(Debug)]
-pub enum DesktopAccessibilityError {
-    EmptyAccessibilityName,
-    DuplicateAccessibility(String),
-    EmptyEventSubject,
-    Io(std::io::Error),
-    CorruptLine(usize),
-}
-
-impl fmt::Display for DesktopAccessibilityError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyAccessibilityName => write!(f, "accessibility name must not be empty"),
-            Self::DuplicateAccessibility(id) => write!(f, "duplicate accessibility {:?}", id),
-            Self::EmptyEventSubject => write!(f, "event subject must not be empty"),
-            Self::Io(e) => write!(f, "io error: {e}"),
-            Self::CorruptLine(n) => write!(f, "corrupt store line {n}"),
+/// Check if a11y bus socket exists.
+pub fn a11y_bus_present() -> bool {
+    // AT-SPI2 registry socket
+    for p in ["/run/user/1000/at-spi/bus_0", "/run/at-spi/bus"] {
+        if Path::new(p).exists() {
+            return true;
         }
     }
-}
-
-impl std::error::Error for DesktopAccessibilityError {}
-
-pub struct DesktopAccessibility {
-    pub name: String,
-    accessibilitys: BTreeMap<String, Accessibility>,
-    events: BTreeMap<String, Event>,
-}
-
-impl DesktopAccessibility {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            accessibilitys: BTreeMap::new(),
-            events: BTreeMap::new(),
-        }
-    }
-
-    pub fn add_accessibility(
-        &mut self,
-        item: Accessibility,
-    ) -> Result<(), DesktopAccessibilityError> {
-        if item.name.trim().is_empty() {
-            return Err(DesktopAccessibilityError::EmptyAccessibilityName);
-        }
-        let id = item.id.clone();
-        if self.accessibilitys.contains_key(&id) {
-            return Err(DesktopAccessibilityError::DuplicateAccessibility(
-                id.clone(),
-            ));
-        }
-        self.accessibilitys.insert(id, item);
-        Ok(())
-    }
-
-    pub fn accessibility_count(&self) -> usize {
-        self.accessibilitys.len()
-    }
-
-    pub fn get_accessibility(&self, id: &str) -> Option<&Accessibility> {
-        self.accessibilitys.get(id)
-    }
-
-    pub fn add_event(&mut self, event: Event) -> Result<(), DesktopAccessibilityError> {
-        if event.subject.trim().is_empty() {
-            return Err(DesktopAccessibilityError::EmptyEventSubject);
-        }
-        self.events.insert(event.id.clone(), event);
-        Ok(())
-    }
-
-    pub fn event_count(&self) -> usize {
-        self.events.len()
-    }
-
-    pub fn get_event(&self, id: &str) -> Option<&Event> {
-        self.events.get(id)
-    }
-    /// Iterate all items in deterministic (id-sorted) order.
-    pub fn accessibilitys(&self) -> impl Iterator<Item = &Accessibility> {
-        self.accessibilitys.values()
-    }
-
-    /// Iterate all events in deterministic (id-sorted) order.
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
-        self.events.values()
-    }
-
-    /// Persist items and events to `path` in a tab-separated text format.
-    /// Field tabs/newlines are flattened to spaces on write.
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let flat = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let mut out = String::new();
-        for it in self.accessibilitys.values() {
-            out.push_str(&format!(
-                "M\t{}\t{}\t{}\t{}\n",
-                flat(&it.id),
-                flat(&it.name),
-                flat(&it.kind),
-                flat(&it.detail)
-            ));
-        }
-        for e in self.events.values() {
-            out.push_str(&format!(
-                "E\t{}\t{}\t{}\t{}\n",
-                flat(&e.id),
-                flat(&e.subject),
-                flat(&e.detail),
-                e.timestamp
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, out)
-    }
-
-    /// Load items and events previously written by `save_to`.
-    /// Missing files yield an empty store; malformed lines are rejected.
-    pub fn load_from(path: &std::path::Path) -> Result<Self, DesktopAccessibilityError> {
-        let mut store = Self::new("default");
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(e) => return Err(DesktopAccessibilityError::Io(e)),
-        };
-        for (lineno, line) in text.lines().enumerate() {
-            let bad = || DesktopAccessibilityError::CorruptLine(lineno + 1);
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["M", id, name, kind, detail] => {
-                    store
-                        .add_accessibility(Accessibility {
-                            id: (*id).into(),
-                            name: (*name).into(),
-                            kind: (*kind).into(),
-                            detail: (*detail).into(),
-                        })
-                        .map_err(|_| bad())?;
-                }
-                ["E", id, subject, detail, ts] => {
-                    let timestamp = ts.parse::<u64>().map_err(|_| bad())?;
-                    store
-                        .add_event(Event {
-                            id: (*id).into(),
-                            subject: (*subject).into(),
-                            detail: (*detail).into(),
-                            timestamp,
-                        })
-                        .map_err(|_| bad())?;
-                }
-                _ => return Err(bad()),
+    // dynamic /run/user/<uid>
+    if let Ok(rd) = std::fs::read_dir("/run/user") {
+        for e in rd.flatten() {
+            let p = e.path().join("at-spi/bus_0");
+            if p.exists() {
+                return true;
             }
         }
-        Ok(store)
     }
+    false
+}
+
+/// Which a11y processes are running.
+pub fn running_procs() -> Vec<&'static str> {
+    A11Y_PROCS
+        .iter()
+        .filter(|p| {
+            std::process::Command::new("pgrep")
+                .args(["-x", p])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        })
+        .copied()
+        .collect()
+}
+
+/// Audit findings.
+pub fn audit() -> Vec<String> {
+    let mut out = Vec::new();
+    let env = inspect_env();
+    let bus = a11y_bus_present();
+    let procs = running_procs();
+
+    if !bus {
+        out.push("AT-SPI bus socket not found".into());
+    }
+    if !env.gtk_modules_has_atk_bridge && std::env::var("GTK_MODULES").is_err() {
+        out.push("GTK_MODULES lacks atk-bridge (GTK a11y bridge disabled)".into());
+    }
+    if env.no_at_bridge_set {
+        out.push("NO_AT_BRIDGE set — AT-SPI disabled".into());
+    }
+    if procs.is_empty() && bus {
+        out.push("AT-SPI bus present but no a11y helper processes (orca/registryd)".into());
+    }
+    out
+}
+
+/// Score: 0-100 accessibility readiness.
+pub fn score() -> u8 {
+    let mut s = 0u8;
+    if a11y_bus_present() {
+        s += 40;
+    }
+    let env = inspect_env();
+    if env.gtk_modules_has_atk_bridge {
+        s += 20;
+    }
+    if !env.no_at_bridge_set {
+        s += 10;
+    }
+    if env.qt_a11y_enabled {
+        s += 10;
+    }
+    if !running_procs().is_empty() {
+        s += 20;
+    }
+    s
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sample_accessibility(id: &str, name: &str) -> Accessibility {
-        Accessibility {
-            id: id.into(),
-            name: name.into(),
-            kind: "default".into(),
-            detail: String::new(),
-        }
+    #[test]
+    fn env_inspect() {
+        let e = inspect_env();
+        // fields exist regardless of live env
+        assert!(e.vars.len() <= A11Y_ENV_VARS.len());
     }
 
     #[test]
-    fn test_create() {
-        let m = DesktopAccessibility::new("DesktopAccessibility");
-        assert_eq!(m.name, "DesktopAccessibility");
-        assert_eq!(m.accessibility_count(), 0);
-        assert_eq!(m.event_count(), 0);
+    fn score_bounded() {
+        let s = score();
+        assert!(s <= 100);
     }
 
     #[test]
-    fn test_add_accessibility() {
-        let mut m = DesktopAccessibility::new("DesktopAccessibility");
-        m.add_accessibility(sample_accessibility("a1", "Alpha"))
-            .unwrap();
-        assert_eq!(m.accessibility_count(), 1);
-        assert!(m.get_accessibility("a1").is_some());
-    }
-
-    #[test]
-    fn test_empty_name_rejected() {
-        let mut m = DesktopAccessibility::new("DesktopAccessibility");
-        assert!(m
-            .add_accessibility(sample_accessibility("x", "   "))
-            .is_err());
-    }
-
-    #[test]
-    fn test_duplicate_rejected() {
-        let mut m = DesktopAccessibility::new("DesktopAccessibility");
-        m.add_accessibility(sample_accessibility("x", "One"))
-            .unwrap();
-        assert!(m
-            .add_accessibility(sample_accessibility("x", "Two"))
-            .is_err());
-    }
-
-    #[test]
-    fn test_event_validation() {
-        let mut m = DesktopAccessibility::new("DesktopAccessibility");
-        let bad = Event {
-            id: "e1".into(),
-            subject: "".into(),
-            detail: String::new(),
-            timestamp: 0,
-        };
-        assert!(m.add_event(bad).is_err());
-        let good = Event {
-            id: "e1".into(),
-            subject: "boot".into(),
-            detail: String::new(),
-            timestamp: 1,
-        };
-        m.add_event(good).unwrap();
-        assert_eq!(m.event_count(), 1);
+    fn audit_is_vec() {
+        let a = audit();
+        // just ensure it doesn't panic
+        let _ = a.len();
     }
 }

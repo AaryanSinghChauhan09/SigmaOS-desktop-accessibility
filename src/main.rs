@@ -1,164 +1,69 @@
-//! SigmaOS-desktop-accessibility — CLI over the persistent accessibility store.
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! sigmaos-a11y — accessibility stack CLI.
 //!
-//! Commands:
-//!   accessibility add <id> <name> [kind] [detail]
-//!   accessibility list
-//!   event add <id> <subject> [detail] [timestamp]
-//!   event list
-//!   stats
-//!
-//! Store location: `--store PATH`, `$SIGMAOS_DESKTOP_ACCESSIBILITY_STORE`, else
-//! `$XDG_STATE_HOME/sigmaos/desktop-accessibility.db`.
+//! Usage:
+//!   sigmaos-a11y status    # bus + procs + env summary
+//!   sigmaos-a11y audit     # findings
+//!   sigmaos-a11y score     # 0-100 readiness
+//!   sigmaos-a11y env       # a11y env vars
 
-use std::path::PathBuf;
+use desktop_accessibility as lib;
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
-
-use desktop_accessibility::{Accessibility, DesktopAccessibility, Event};
-
-fn fail(msg: impl std::fmt::Display) -> ExitCode {
-    eprintln!("sigmaos-desktop-accessibility: {msg}");
-    ExitCode::FAILURE
-}
-
-fn usage() -> ! {
-    eprintln!(
-        "usage: sigmaos-desktop-accessibility [--store PATH] <command>\n\
-         \n\
-         commands:\n\
-         \x20 accessibility add <id> <name> [kind] [detail]\n\
-         \x20 accessibility list\n\
-         \x20 event add <id> <subject> [detail] [timestamp]\n\
-         \x20 event list\n\
-         \x20 stats"
-    );
-    std::process::exit(2);
-}
-
-fn store_path(args: &[String]) -> Result<(PathBuf, Vec<String>), ExitCode> {
-    let mut path = std::env::var("SIGMAOS_DESKTOP_ACCESSIBILITY_STORE")
-        .map(PathBuf::from)
-        .ok()
-        .or_else(|| {
-            std::env::var("XDG_STATE_HOME")
-                .ok()
-                .map(|d| PathBuf::from(d).join("sigmaos/desktop-accessibility.db"))
-        })
-        .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .map(|h| PathBuf::from(h).join(".local/state/sigmaos/desktop-accessibility.db"))
-        })
-        .unwrap_or_else(|| PathBuf::from("desktop-accessibility.db"));
-    let mut rest = Vec::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        if a == "--store" {
-            match it.next() {
-                Some(p) => path = PathBuf::from(p),
-                None => return Err(fail("--store requires a path")),
-            }
-        } else {
-            rest.push(a.clone());
-        }
-    }
-    Ok((path, rest))
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        usage();
-    }
-    let (path, rest) = match store_path(&args) {
-        Ok(v) => v,
-        Err(code) => return code,
-    };
-    let mut store = match DesktopAccessibility::load_from(&path) {
-        Ok(s) => s,
-        Err(e) => return fail(format!("cannot load {}: {e}", path.display())),
-    };
-    let (cmd, rest) = match rest.split_first() {
-        Some((c, sub)) => (c.as_str(), sub),
-        None => usage(),
-    };
-
-    let mut dirty = false;
-    match cmd {
-        "accessibility" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, name) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(n)) => (i.clone(), n.clone()),
-                    _ => usage(),
-                };
-                let kind = rest.get(3).cloned().unwrap_or_else(|| "default".into());
-                let detail = rest.get(4).cloned().unwrap_or_default();
-                match store.add_accessibility(Accessibility {
-                    id,
-                    name,
-                    kind,
-                    detail,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
+    let args: Vec<String> = std::env::args().collect();
+    match args.get(1).map(String::as_str).unwrap_or("status") {
+        "status" => {
+            println!(
+                "bus:      {}",
+                if lib::a11y_bus_present() {
+                    "present"
+                } else {
+                    "absent"
                 }
-            }
-            Some("list") => {
-                for it in store.accessibilitys() {
-                    println!("{}\t{}\t{}\t{}", it.id, it.name, it.kind, it.detail);
+            );
+            let procs = lib::running_procs();
+            println!(
+                "procs:    {}",
+                if procs.is_empty() {
+                    "none".into()
+                } else {
+                    procs.join(", ")
                 }
-            }
-            _ => usage(),
-        },
-        "event" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, subject) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(s)) => (i.clone(), s.clone()),
-                    _ => usage(),
-                };
-                let detail = rest.get(3).cloned().unwrap_or_default();
-                let timestamp = match rest.get(4) {
-                    Some(t) => match t.parse::<u64>() {
-                        Ok(v) => v,
-                        Err(_) => return fail(format!("invalid timestamp: {t}")),
-                    },
-                    None => now(),
-                };
-                match store.add_event(Event {
-                    id,
-                    subject,
-                    detail,
-                    timestamp,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
-                }
-            }
-            Some("list") => {
-                for e in store.events() {
-                    println!("{}\t{}\t{}\t{}", e.id, e.subject, e.timestamp, e.detail);
-                }
-            }
-            _ => usage(),
-        },
-        "stats" => {
-            println!("accessibilitys: {}", store.accessibility_count());
-            println!("events: {}", store.event_count());
+            );
+            let env = lib::inspect_env();
+            println!("gtk atk-bridge: {}", env.gtk_modules_has_atk_bridge);
+            println!("no_at_bridge:   {}", env.no_at_bridge_set);
+            println!("qt a11y:        {}", env.qt_a11y_enabled);
+            println!("score:    {}/100", lib::score());
+            ExitCode::SUCCESS
         }
-        _ => usage(),
-    }
-
-    if dirty {
-        if let Err(e) = store.save_to(&path) {
-            return fail(format!("cannot save {}: {e}", path.display()));
+        "audit" => {
+            let a = lib::audit();
+            if a.is_empty() {
+                println!("a11y stack OK");
+                ExitCode::SUCCESS
+            } else {
+                for f in &a {
+                    println!("FINDING {f}");
+                }
+                ExitCode::FAILURE
+            }
+        }
+        "score" => {
+            println!("{}", lib::score());
+            ExitCode::SUCCESS
+        }
+        "env" => {
+            let env = lib::inspect_env();
+            for (k, v) in &env.vars {
+                println!("{k}={v}");
+            }
+            ExitCode::SUCCESS
+        }
+        _ => {
+            eprintln!("usage: sigmaos-a11y <status|audit|score|env>");
+            ExitCode::from(2)
         }
     }
-    ExitCode::SUCCESS
 }
