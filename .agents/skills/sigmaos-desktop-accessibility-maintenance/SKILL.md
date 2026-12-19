@@ -1,6 +1,6 @@
 ---
 name: sigmaos-desktop-accessibility-maintenance
-description: Maintain SigmaOS-desktop-accessibility (system): desktop accessibility
+description: "Maintain SigmaOS-desktop-accessibility (system): desktop accessibility"
 ---
 
 # SigmaOS-desktop-accessibility Maintenance & Parity Skill
