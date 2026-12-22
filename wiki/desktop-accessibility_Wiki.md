@@ -4,7 +4,7 @@ desktop accessibility
 
 ## Component contract
 
-- **Provides:** component
+- **Provides:** `sigmaos-desktop-accessibility`
 - **Maturity:** Implemented
 - **Language:** rust
 
